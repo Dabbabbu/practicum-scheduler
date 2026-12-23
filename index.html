@@ -981,7 +981,7 @@ function slotPriority(name,c){
 // ── 버전 (고칠 때 이 두 줄만 올리면 화면·인쇄물에 함께 반영됨) ──
 const APP_VERSION="4.1";
 const APP_UPDATED="2026-12-23";
-const APP_CHANGES={"4.1":"연속 순환 - S6부터 Cine까지 바로 다음 검사실로 이어서 이동 (되돌아가는 이동은 최소화)","4.0":"검사실 균등 분배 - 한 학생이 같은 검사실에 몰리지 않게 (최다 6일 → 3일)"};
+const APP_CHANGES={"4.1":"연속 순환 - S6부터 Cine까지 바로 다음 검사실로 이동, 두 칸짜리 방은 이틀~사흘 연속 (되돌아가는 이동은 최소화)","4.0":"검사실 균등 분배 - 한 학생이 같은 검사실에 몰리지 않게 (최다 6일 → 3일)"};
 function showVersion(){
   const el=document.getElementById("hdver"); if(!el)return;
   el.innerHTML=`<b>v${APP_VERSION}</b> · ${APP_UPDATED} 업데이트`;
@@ -1279,6 +1279,7 @@ function applySlotPrev(){ closeSlotPrev(); applyRecommendedSlots(); }
 /* ============================================================
    핵심 배정 알고리즘 (proto.py 검증본 포팅)
    ============================================================ */
+const WIDE_MAX_DAYS=4;          // 두 칸짜리 방(ER 등)의 학생별 합계 최대 일수: 이틀씩 두 바퀴 = 4일. 3으로 낮추면 하루만 있다 가는 경우가 늘어난다
 const ORDER_ITER=8000000;      // 연속 순환 정리 반복 횟수(클수록 바로 다음 검사실 이동이 늘고 느려짐)
 // 그날 표의 '오른쪽 끝' 파트: 인터벤션·심혈관. 그날 둘 다 비었으면 사람이 있는 마지막 파트(첫 파트는 제외)
 function dayEndGroups(filled, order){
@@ -1296,12 +1297,12 @@ function backwardMoves(m){
 }
 // '바로 다음 검사실'로 이어진 이동 수 / 전체 이동 수 (그날 사람이 없는 방은 건너뛴 것으로 보지 않음)
 function nextMoves(m){
-  let next=0, stay=0, total=0; const ds=Object.keys(m.slotmap).sort(), ord=m.uniqRooms, Q=ord.length;
+  let next=0, stay=0, stay1=0, total=0; const ds=Object.keys(m.slotmap).sort(), ord=m.uniqRooms, Q=ord.length;
   for(let i=1;i<ds.length;i++){ const open=new Set(Object.keys(m.slotmap[ds[i]]).map(k=>m.roomNames[+k]));
     for(const lab in m.labslot[ds[i]]){ const p=m.labslot[ds[i-1]][lab], q=m.labslot[ds[i]][lab]; if(p==null) continue; total++;
-      const a=ord.indexOf(m.roomNames[p]), b=ord.indexOf(m.roomNames[q]); if(a===b){ stay++; continue; }
+      const a=ord.indexOf(m.roomNames[p]), b=ord.indexOf(m.roomNames[q]); if(a===b){ if(m.roomNames.filter(r=>r===ord[a]).length>1) stay++; else stay1++; continue; }
       let x=(a+1)%Q; while(x!==b && !open.has(ord[x])) x=(x+1)%Q; if(x===b) next++; } }
-  return {next,stay,total};
+  return {next,stay,stay1,total};   // stay: 두 칸짜리 방 연속, stay1: 한 칸짜리 방에 하루 더
 }
 function schedule(){
   const days=workingDays();
@@ -1551,7 +1552,8 @@ function schedule(){
   // ── 연속 순환: MR1 → MR2 → MR3처럼 '바로 다음 검사실'로 이어지도록 같은 날 학생끼리 자리 교환 ──
   //   앞 단계(차선 선택·보충·균등 분배)는 방향을 보지 않아 CT2 → MR2 같은 되돌아감이 생긴다. 여기서 마지막으로 정리한다.
   //   · 우선순위: 모든 필수 검사실 1회 이상 > 한 검사실 최대 일수 제한 > 역방향 최소 > 바로 다음 검사실 이동 최대
-  //   · 두 명이 들어가는 방(ER 등)은 앞뒤 방이 한 명이라, 하루 더 머물거나 건너뛰는 이동이 매일 몇 건은 남는다. 같은 방 3일 연속은 피한다.
+  //   · MRI·CT는 들어오면 끝까지(MR1 → MR2 → MR3) 이어서 배우고 나간다.
+  //   · 하루 두 명 이상 들어가는 방(ER · S1,2 · Philips 등)은 같은 학생이 이틀~사흘 연속으로 있도록 만든 자리다. 하루만 있다 나가거나 나흘 이상 있는 것을 피한다.
   //   · 오른쪽 끝(인터벤션·심혈관) → 첫 파트(일반촬영)는 한 바퀴를 돈 것이므로 역방향이 아니다. 비어 있는 방은 건너뛰어도 '바로 다음'이다.
   //   · 이미 채워진 칸끼리만 맞바꾸므로 빈칸 위치·핵의학·종양 주차는 바뀌지 않는다. 난수 씨앗이 고정이라 같은 설정이면 결과도 같다.
   function orderRooms(){
@@ -1567,23 +1569,34 @@ function schedule(){
     // 그날 '오른쪽 끝' = 인터벤션·심혈관(사람이 있는 날), 비어 있으면 그날 사람이 있는 마지막 파트
     const isBack=(d,a,b)=> b<a && !(endOf[d].includes(gOf[a]) && gOf[b]===firstG);
     const endOf=disos.map(ds=>dayEndGroups(Object.keys(slotmap[ds]).map(k=>grpNames[+k]),uniqGroups));
+    // 두 칸짜리 방(그 방 칸이 둘 이상), 파트 안에서 끊기는 이동 벌점(MRI 6 · CT 3)
+    const wide=uniqRooms.map(r=>roomNames.filter(x=>x===r).length>1);
+    const partW=g=>g==="MRI"?6:g==="CT"?3:0;
+    const cut=(a,b)=>{ if(b===a+1||a===b) return 0; let c=0; if(a+1<Q&&gOf[a+1]===gOf[a]) c+=partW(gOf[a]); if(b>0&&gOf[b-1]===gOf[b]) c+=partW(gOf[b]); return c; };
     const openOf=disos.map(ds=>{ const o=new Uint8Array(Q); for(const k in slotmap[ds]) o[roomOf[+k]]=1; return o; });
     const tabs={}, tc=disos.map((ds,d)=>{ if(d+1>=D) return null; const op=openOf[d+1], key=endOf[d].join()+'|'+op.join('');
       if(tabs[key]) return tabs[key]; const t=tabs[key]=new Float64Array(Q*Q);
       for(let a=0;a<Q;a++) for(let b=0;b<Q;b++){ let k=0; for(let x=(a+1)%Q; x!==b; x=(x+1)%Q) k+=op[x];   // 사이에 낀(사람이 있는) 방 수
-        t[a*Q+b]= a===b?6 : isBack(d,a,b)?40+0.2*(a-b) : k===0?0 : 5+0.35*(k-1)+0.01*(k-1)*(k-1); } return t; });
-    // 방문 횟수 비용표: 한 검사실 최대 일수 = 3일(인원·기간상 3일로 안 되면 평균을 올림한 값)
+        t[a*Q+b]= a===b?(wide[a]?0:8) : (isBack(d,a,b)?40+0.2*(a-b) : k===0?0 : 8+0.35*(k-1)+0.01*(k-1)*(k-1)) + (k===0?0:cut(a,b)); } return t; });
+    // 방문 횟수 비용표: 한 검사실 최대 일수 = 3일, 두 칸짜리 방은 이틀씩 두 번이면 4일(인원·기간상 3일로 안 되면 평균을 올림한 값)
     const M=D+1, vc=new Float64Array(Q*(M+1));
-    for(let r=0;r<Q;r++){ const lim=Math.max(3,Math.ceil(capDays[r]/S));
+    for(let r=0;r<Q;r++){ const lim=Math.max(wide[r]?WIDE_MAX_DAYS:3,Math.ceil(capDays[r]/S));
       for(let n=0;n<=M;n++) vc[r*(M+1)+n]= (n===0?(OVERFLOW_ROOMS.has(uniqRooms[r])?2:400):0)
         + (n>lim?120*(n-lim):0) + 0.05*n*n; }
     const R1=k=>roomOf[k];
     // 전체 비용(처음 한 번만). 이후에는 교환으로 달라지는 부분만 계산한다.
     const total=()=>{ let c=0; for(let i=0;i<S;i++){ let p=-1; for(let d=0;d<D;d++){ const k=at[d*S+i]; if(k<0){p=-1;continue;} const r=R1(k); if(p>=0)c+=tc[d-1][p*Q+r]; p=r; }
-      for(let r=0;r<Q;r++) c+=vc[r*(M+1)+cnt[i*Q+r]]; } return c; };   // 3일 연속 벌점은 차이만 쓰므로 여기서는 뺀다
+      for(let r=0;r<Q;r++) c+=vc[r*(M+1)+cnt[i*Q+r]]; } return c; };   // 연속 체류 벌점은 차이만 쓰므로 여기서는 뺀다
     const edge=(i,d)=>{ if(d<0||d+1>=D) return 0; const x=at[d*S+i], y=at[(d+1)*S+i]; return (x<0||y<0)?0:tc[d][R1(x)*Q+R1(y)]; };
-    const stay3=(i,d)=>{ if(d<1||d+1>=D) return 0; const x=at[(d-1)*S+i], y=at[d*S+i], z=at[(d+1)*S+i]; return (x<0||y<0||z<0||R1(x)!==R1(y)||R1(y)!==R1(z))?0:10; };
-    const ends=(i,d,e)=>edge(i,d-1)+edge(i,e)+stay3(i,d-1)+stay3(i,d)+(e>d?stay3(i,e):0)+(e+1>d?stay3(i,e+1):0);
+    // 연속 체류 벌점: d일이 '체류 마지막 날'일 때 계산. 두 칸짜리 방은 하루만(4) · 나흘 이상(하루당 15), 한 칸짜리는 사흘 이상(하루당 15)
+    const rAt=(i,d)=>{ if(d<0||d>=D) return -1; const k=at[d*S+i]; return k<0?-1:R1(k); };
+    const stayEnd=(i,d)=>{ const r=rAt(i,d); if(r<0) return 0; const nx=rAt(i,d+1); if(nx===r) return 0;
+      let n=1; while(rAt(i,d-n)===r) n++; const lim=wide[r]?3:2; let c=n>lim?15*(n-lim):0;
+      if(wide[r]&&n===1&&nx>=0&&rAt(i,d-1)>=0) c+=4; return c; };
+    // d~e일이 바뀔 때 영향을 받는 체류: d-1일부터, e 다음 체류가 끝나는 날까지
+    const ends=(i,d,e)=>{ let c=edge(i,d-1)+edge(i,e); const r=rAt(i,e+1); let f=e+1; if(r>=0) while(rAt(i,f+1)===r) f++;
+      if(e-d<6){ for(let x=d-1;x<=f;x++) c+=stayEnd(i,x); return c; }
+      for(let x=d-1;x<=d+3;x++) c+=stayEnd(i,x); for(let x=Math.max(d+4,e-3);x<=f;x++) c+=stayEnd(i,x); return c; };
     const mv=(i,from,to)=>{ const u=i*Q+from, v=i*Q+to, fu=from*(M+1)+cnt[u], tv=to*(M+1)+cnt[v]; cnt[u]--; cnt[v]++; return vc[fu-1]-vc[fu]+vc[tv+1]-vc[tv]; };
     let seed=20261223; const rnd=()=>{ seed=(seed+0x6D2B79F5)|0; let t=Math.imul(seed^(seed>>>15),1|seed); t=(t+Math.imul(t^(t>>>7),61|t))^t; return ((t^(t>>>14))>>>0)/4294967296; };
     const ri=n=>(rnd()*n)|0;
@@ -1763,7 +1776,7 @@ function renderReport(m){
   html+=`<span class="pill ${v.okStu===m.N?'ok':'warn'}">이수 완료: ${v.okStu}/${m.N}명</span>`;
   const _bk=backwardMoves(m);
   const _nx=nextMoves(m);
-  html+=`<span class="pill ok" title="같은 방에 하루 더: ${_nx.stay}건">바로 다음 검사실로 이동: ${_nx.next}/${_nx.total}건</span>`;
+  html+=`<span class="pill ok" title="바로 다음 검사실 ${_nx.next}건 + 두 칸짜리 방 연속 ${_nx.stay}건">순서대로 이동: ${_nx.next+_nx.stay}/${_nx.total}건</span>`;
   html+=`<span class="pill ${_bk.length?'warn':'ok'}" title="${_x(_bk.slice(0,20).map(b=>`${b.label} ${b.diso} ${b.from}→${b.to}`).join(' / '))}">역방향 이동: ${_bk.length}건</span>`;
   if(m.warnings.length){
     html+=`<div class="msg warn"><b>주의</b><br>${[...new Set(m.warnings)].slice(0,6).join("<br>")}</div>`;
